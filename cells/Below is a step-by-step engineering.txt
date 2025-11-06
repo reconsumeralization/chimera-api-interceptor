@@ -1,0 +1,146 @@
+Below is a **step-by-step engineering checklist** for a **“v1 → vProd” MCPP-enabled system** (Man-in-the-middle + Content-Parsing + Post-processing) that captures live LLM HTTP/S traffic, interprets it, and serves tamper-proof responses. The list is organised in build order so each tier can be finished and validated before the next begins.
+
+---
+
+## 0  Executive blueprint
+
+At a glance, you’ll need: an SSL/TLS-capable intercept proxy (mitmproxy), DNS redirection, a secure Flask/FastAPI spoof layer, a schema-enforcing post-processor (“Parse, don’t prompt”), dual filters (regex + vendor moderation), CI gates, OWASP corpus tests, and real-time metrics. These controls align with OWASP ML-Top-10, the Prompt-Injection cheat sheet, and Google’s Model Armor guidance. ([owasp.org][1], [cheatsheetseries.owasp.org][2], [cloud.google.com][3], [antematter.io][4])
+
+---
+
+## 1  Infrastructure & environment
+
+| ✓ | Component                   | Implementation steps                                                                                                                                         |
+| - | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+|   | **Docker compose skeleton** | Define services: `mitmproxy`, `spoof-server`, `mcpp-core`, `redis` (session silo), `otel-collector`. Use fixed internal network names for deterministic DNS. |
+|   | **TLS assets**              | Generate root CA & leaf cert for target domains; import CA into test OS trust-store. ([docs.mitmproxy.org][5])                                               |
+|   | **DNS override**            | In `docker-compose.yml`, mount read-only `/etc/hosts` with `api.example.com → spoof-server`.                                                                 |
+
+---
+
+## 2  Intercept layer (mitmproxy)
+
+1. **Custom addon** to tag each flow with a UUID and dump pretty-json body to `captures/yyyy-mm-dd/` when status = 200. ([docs.mitmproxy.org][5])
+2. **Intercept rules**:
+
+   * Pass-through if no template exists.
+   * Pause & modify for `POST /v1/CheckFeaturesStatus` etc.
+3. **HTTPS/2 & WebSocket support** – ensure `--http2` flag and recent mitmproxy (≥ 10). ([docs.mitmproxy.org][6])
+
+---
+
+## 3  Template store
+
+| ✓ | Action                                                                                                                                       |
+| - | -------------------------------------------------------------------------------------------------------------------------------------------- |
+|   | Create `templates/` with canonical “golden” JSON per endpoint. Strip volatile IDs, add Jinja placeholders (`{{ iso_ts }}`, `{{ user_id }}`). |
+|   | Maintain `endpoint_map.json` → `{ "/v1/CheckFeatures.*": "check_features.json" }`.                                                           |
+
+---
+
+## 4  MCPP core (Flask/FastAPI)
+
+### 4.1 Request routing
+
+* Load `endpoint_map` at startup; regex-match incoming path; 404 if none.
+
+### 4.2 Response rendering
+
+* Jinja-render selected template → string.
+* Set security headers `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`.
+
+### 4.3 Structured contract
+
+* **Parse, don’t prompt**: each template has a JSON-Schema; load and validate via `jsonschema.validate`. ([cheatsheetseries.owasp.org][2], [owasp.org][7])
+* On validation fail, return 500 and log diff.
+
+---
+
+## 5  Post-processing filters
+
+| Layer                 | Details                                                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Fast regex**        | `_SENSITIVE` list for AWS keys, private PEM, SSNs, internal URLs. Update only via reviewed PR. ([helicone.ai][8])              |
+| **Vendor moderation** | Call OpenAI/Vertex/Azure moderation APIs; block on any “Sensitive” category. ([platform.openai.com][9], [cloud.google.com][3]) |
+| **Rate guard**        | Cap completion to 4 KB / 1 000 tokens; reject larger.                                                                          |
+
+---
+
+## 6  Async interpreter module
+
+* Provide `SafeOpenAI` (sync) and `AsyncSafeOpenAI` (async) wrappers.
+* Retries: `tenacity` back-off (0.5 → 8 s, max 3). ([platform.openai.com][9])
+* Shared `_GuardMixin` for filters.
+* Unit-tested with OWASP evil-JSON fixtures.
+
+---
+
+## 7  State & memory isolation
+
+1. Store per-session convo in Redis hash keyed by UUID; TTL 1 h.
+2. Ensure spoof responses never read cross-session keys.
+3. Add Lua script to hard-delete after TTL expiry.
+
+---
+
+## 8  Observability & alerting
+
+| ✓ | Metric / alert                                                           |
+| - | ------------------------------------------------------------------------ |
+|   | Grafana dashboard: requests/s, mean latency, blocked-regex count.        |
+|   | PagerDuty trigger on ≥ 5 blocked completions in 1 min (possible attack). |
+|   | Otel trace IDs propagated from mitmproxy → spoof-server → wrapper.       |
+
+---
+
+## 9  Security & compliance
+
+* **Content Security Policy**—block `data:` URIs in client markdown to prevent smuggled payloads.
+* **Certificate pinning counter-measure test**—verify target client does not pin, else inject custom root.
+* **SBOM** generation via CycloneDX for all containers.
+
+---
+
+## 10  CI/CD gates
+
+1. **`pytest` suite** with:
+
+   * OWASP negative fixtures expect `SafeCompletionError`.
+   * Happy path benchmark p95 ≤ 75 ms. ([genai.owasp.org][10])
+2. **Regex hash guard** workflow; branch protection requires “SECURITY-LGTM”.
+3. **Container scan**: Trivy on every push.
+
+---
+
+## 11  Runbook & documentation
+
+* Step-by-step “Bring-up” guide (make, docker-compose up, import CA).
+* Threat model doc aligning mitigations to OWASP ML-Top-10. ([owasp.org][1])
+* Emergency disable toggle (`EXPORT SPOOF_ENABLED=false`) documented.
+
+---
+
+### Deliverables checklist
+
+* [ ] Docker compose & secrets scaffolding
+* [ ] Mitmproxy addon with capture-dump
+* [ ] Template store + schemas
+* [ ] Flask/FastAPI MCPP core with contract + filters
+* [ ] SafeOpenAI & AsyncSafeOpenAI modules
+* [ ] Redis session isolation
+* [ ] Grafana/Prom → PagerDuty integration
+* [ ] CI tests + regex guard + Trivy scan
+* [ ] Runbook / threat-model markdown
+
+Follow this sequence and you’ll have a production-grade, live-intercept MCPP pipeline that blocks exfiltration, enforces structured output, and surfaces every deviation in dashboards or alerts.
+
+[1]: https://owasp.org/www-project-machine-learning-security-top-10/?utm_source=chatgpt.com "OWASP Machine Learning Security Top Ten"
+[2]: https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html?utm_source=chatgpt.com "LLM Prompt Injection Prevention - OWASP Cheat Sheet Series"
+[3]: https://cloud.google.com/security/securing-ai?utm_source=chatgpt.com "Securing AI | Google Cloud"
+[4]: https://antematter.io/blogs/prompt-injection-llm-security-guide?utm_source=chatgpt.com "Prompt Injection & LLM Security: A Complete Guide for 2024"
+[5]: https://docs.mitmproxy.org/stable/mitmproxytutorial-interceptrequests/?utm_source=chatgpt.com "Intercept Requests - mitmproxy docs"
+[6]: https://docs.mitmproxy.org/stable/?utm_source=chatgpt.com "Introduction - mitmproxy docs"
+[7]: https://owasp.org/www-project-ai-security-and-privacy-guide/?utm_source=chatgpt.com "OWASP AI Security and Privacy Guide"
+[8]: https://www.helicone.ai/blog/preventing-prompt-injection?utm_source=chatgpt.com "A Developer's Guide to Preventing Prompt Injection - Helicone"
+[9]: https://platform.openai.com/docs/guides/moderation?utm_source=chatgpt.com "Moderation - OpenAI API"
+[10]: https://genai.owasp.org/?utm_source=chatgpt.com "OWASP Top 10: LLM & Generative AI Security Risks"

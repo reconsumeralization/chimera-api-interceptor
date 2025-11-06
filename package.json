@@ -1,0 +1,15 @@
+{
+  "name": "project-chimera",
+  "version": "2.1.0",
+  "description": "A local interception server for dynamic API response spoofing.",
+  "main": "chimera_server.js",
+  "scripts": {
+    "start": "node chimera_server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "https": "^1.0.0",
+    "self-signed": "^1.1.1",
+    "use-mcp": "^0.0.9"
+  }
+}

@@ -1,0 +1,67 @@
+import { describe, it, expect } from 'vitest';
+
+class LruCache {
+    private cache: Map<string, { size: number, data: any }>;
+    private maxSizeInBytes: number;
+    private currentSizeInBytes: number;
+
+    constructor({ maxSizeInBytes }) {
+        this.cache = new Map();
+        this.maxSizeInBytes = maxSizeInBytes;
+        this.currentSizeInBytes = 0;
+    }
+
+    set(key, value) {
+        const size = value.length; 
+        if (size > this.maxSizeInBytes) return;
+
+        while (this.currentSizeInBytes + size > this.maxSizeInBytes) {
+            const oldestKey = this.cache.keys().next().value;
+            this.delete(oldestKey);
+        }
+
+        this.cache.set(key, { size, data: value });
+        this.currentSizeInBytes += size;
+    }
+
+    get(key) {
+        const entry = this.cache.get(key);
+        if (entry) {
+            this.cache.delete(key);
+            this.cache.set(key, entry);
+            return entry.data;
+        }
+    }
+    
+    delete(key) {
+        const entry = this.cache.get(key);
+        if (entry) {
+            this.currentSizeInBytes -= entry.size;
+            this.cache.delete(key);
+        }
+    }
+
+    has(key) {
+        return this.cache.has(key);
+    }
+}
+
+describe('LRU Cache Eviction Logic', () => {
+  it('evicts the least recently used item based on byte size, not by item count', () => {
+    const cache = new LruCache({ maxSizeInBytes: 100 });
+    const bigItem = Buffer.alloc(80);
+    const smallItem = Buffer.alloc(10);
+    const evictorItem = Buffer.alloc(15);
+    
+    cache.set('big', bigItem);     
+    cache.set('small', smallItem); 
+    
+    expect(cache.has('big')).toBe(true);
+    
+    cache.set('evictor', evictorItem); 
+    
+    expect(cache.has('big')).toBe(false);
+    expect(cache.has('small')).toBe(true);
+    expect(cache.has('evictor')).toBe(true);
+  });
+});
